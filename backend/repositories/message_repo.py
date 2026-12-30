@@ -227,12 +227,19 @@ async def upsert_messages_batch(
             # The old per-message query considered the newest 20 rows after
             # excluding the current ID. Rebuild that same window in memory.
             recent = sorted(
-                recent_by_direction.get(direction, []),
-                key=lambda candidate: _parse_created_at(candidate["created_at"]) or datetime.datetime.min.replace(tzinfo=datetime.timezone.utc),
+                (
+                    item for item in recent_by_direction.get(direction, [])
+                    if str(item["id"]) != msg_id
+                ),
+                key=lambda item: _parse_created_at(item["created_at"]) or datetime.datetime.min.replace(tzinfo=datetime.timezone.utc),
                 reverse=True,
-            )
-            for candidate in (item for item in recent if str(item["id"]) != msg_id):
-                if sum(1 for item in recent if str(item["id"]) != msg_id and (_parse_created_at(item["created_at"]) or datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)) >= (_parse_created_at(candidate["created_at"]) or datetime.datetime.min.replace(tzinfo=datetime.timezone.utc))) > 20:
+            )[:20]
+            for candidate in recent:
+                if _normalize_message(candidate["message"]) != normalized:
+                    continue
+                candidate_ts = _parse_created_at(candidate["created_at"])
+                if candidate_ts and abs((timestamp - candidate_ts).total_seconds()) <= _DUPLICATE_WINDOW_SECONDS:
+                    duplicate = True
                     break
                 if _normalize_message(candidate["message"]) != normalized:
                     continue
