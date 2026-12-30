@@ -28,7 +28,7 @@ def _parse_created_at(value: Optional[str]) -> Optional[datetime.datetime]:
     if not value:
         return None
     if isinstance(value, datetime.datetime):
-        return value
+        return value.replace(tzinfo=datetime.timezone.utc) if value.tzinfo is None else value
     if isinstance(value, (int, float)):
         ts_sec = value / 1000.0 if value > 1e10 else float(value)
         return datetime.datetime.fromtimestamp(ts_sec, tz=datetime.timezone.utc)
@@ -41,7 +41,8 @@ def _parse_created_at(value: Optional[str]) -> Optional[datetime.datetime]:
         except (ValueError, OverflowError):
             return None
     try:
-        return datetime.datetime.fromisoformat(val_str.replace("Z", "+00:00"))
+        parsed = datetime.datetime.fromisoformat(val_str.replace("Z", "+00:00"))
+        return parsed.replace(tzinfo=datetime.timezone.utc) if parsed.tzinfo is None else parsed
     except ValueError:
         return None
 
@@ -235,12 +236,6 @@ async def upsert_messages_batch(
                 reverse=True,
             )[:20]
             for candidate in recent:
-                if _normalize_message(candidate["message"]) != normalized:
-                    continue
-                candidate_ts = _parse_created_at(candidate["created_at"])
-                if candidate_ts and abs((timestamp - candidate_ts).total_seconds()) <= _DUPLICATE_WINDOW_SECONDS:
-                    duplicate = True
-                    break
                 if _normalize_message(candidate["message"]) != normalized:
                     continue
                 candidate_ts = _parse_created_at(candidate["created_at"])
