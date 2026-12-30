@@ -28,7 +28,7 @@ def _parse_created_at(value: Optional[str]) -> Optional[datetime.datetime]:
     if not value:
         return None
     if isinstance(value, datetime.datetime):
-        return value
+        return value.replace(tzinfo=datetime.timezone.utc) if value.tzinfo is None else value
     if isinstance(value, (int, float)):
         ts_sec = value / 1000.0 if value > 1e10 else float(value)
         return datetime.datetime.fromtimestamp(ts_sec, tz=datetime.timezone.utc)
@@ -41,7 +41,8 @@ def _parse_created_at(value: Optional[str]) -> Optional[datetime.datetime]:
         except (ValueError, OverflowError):
             return None
     try:
-        return datetime.datetime.fromisoformat(val_str.replace("Z", "+00:00"))
+        parsed = datetime.datetime.fromisoformat(val_str.replace("Z", "+00:00"))
+        return parsed.replace(tzinfo=datetime.timezone.utc) if parsed.tzinfo is None else parsed
     except ValueError:
         return None
 
@@ -138,14 +139,18 @@ async def upsert_messages_batch(
     account_username: str = "",
 ) -> None:
     """
-    Bulk-upsert a list of raw Zernio message dicts into the messages table.
-    Each dict is expected to have the shape returned by zernio_service.get_messages().
+    Bulk-upsert raw Zernio messages with a fixed number of database round trips.
+
+    Duplicate detection is done against one prefetched snapshot and then updated
+    in memory as rows are accepted, preserving the two-second same-direction
+    duplicate check for messages within this batch.
     """
+    prepared = []
     for msg in messages:
         if not isinstance(msg, dict):
             continue
         msg_id = msg.get("id") or msg.get("message_id")
-        if not msg_id:
+        if not msg_id or str(msg_id).startswith("sent_"):
             continue
 
         sender = msg.get("sender") or {}
@@ -162,19 +167,109 @@ async def upsert_messages_batch(
         else:
             direction = "outgoing" if is_from_me else "incoming"
 
-        await upsert_message(
-            conn,
-            msg_id=str(msg_id),
-            conversation_id=conversation_id,
-            sender_id=sender.get("id") or msg.get("senderId"),
-            sender_name=sender.get("name") or sender.get("username") or msg.get("senderName"),
-            message=msg.get("text") or msg.get("message"),
-            direction=direction,
-            created_at=parsed_ts,
-            platform=platform,
-            account_username=account_username,
+        prepared.append((
+            str(msg_id),
+            str(conversation_id),
+            sender.get("id") or msg.get("senderId"),
+            sender.get("name") or sender.get("username") or msg.get("senderName"),
+            msg.get("text") or msg.get("message"),
+            direction,
+            parsed_ts,
+            platform,
+            account_username,
+        ))
+
+    if not prepared:
+        return
+
+    timestamps = [_parse_created_at(row[6]) for row in prepared]
+    valid_timestamps = [ts for ts in timestamps if ts is not None]
+    candidates = []
+    if valid_timestamps:
+        directions = list({row[5] for row in prepared})
+        batch_ids = [row[0] for row in prepared]
+        candidates = await conn.fetch(
+            """
+            WITH ranked AS (
+                SELECT id, message, created_at, direction,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY direction ORDER BY created_at DESC
+                       ) AS row_num
+                FROM messages
+                WHERE conversation_id = $1
+                  AND direction = ANY($2::text[])
+            )
+            SELECT id, message, created_at, direction, row_num
+            FROM ranked
+            WHERE row_num <= 20 + cardinality($3::text[])
+            """,
+            str(conversation_id),
+            directions,
+            batch_ids,
         )
 
+    # Keep only the same recent candidates each per-message check would see.
+    # Include accepted batch rows so duplicates within this batch are caught too.
+    accepted = []
+    recent_by_direction = {
+        direction: [row for row in candidates if row["direction"] == direction]
+        for direction in {row[5] for row in prepared}
+    }
+
+    for row in prepared:
+        msg_id, _, _, _, message, direction, created_at, *_ = row
+        timestamp = _parse_created_at(created_at)
+        duplicate = False
+        if timestamp is not None:
+            normalized = _normalize_message(message)
+            # The old per-message query considered the newest 20 rows after
+            # excluding the current ID. Rebuild that same window in memory.
+            recent = sorted(
+                (
+                    item for item in recent_by_direction.get(direction, [])
+                    if str(item["id"]) != msg_id
+                ),
+                key=lambda item: _parse_created_at(item["created_at"]) or datetime.datetime.min.replace(tzinfo=datetime.timezone.utc),
+                reverse=True,
+            )[:20]
+            for candidate in recent:
+                if _normalize_message(candidate["message"]) != normalized:
+                    continue
+                candidate_ts = _parse_created_at(candidate["created_at"])
+                if candidate_ts and abs((timestamp - candidate_ts).total_seconds()) <= _DUPLICATE_WINDOW_SECONDS:
+                    duplicate = True
+                    break
+
+        if duplicate:
+            continue
+
+        accepted.append(row)
+        recent_by_direction.setdefault(direction, []).append({
+            "id": msg_id,
+            "message": message,
+            "created_at": timestamp,
+            "direction": direction,
+        })
+
+    if not accepted:
+        return
+
+    await conn.executemany(
+        """
+        INSERT INTO messages
+            (id, conversation_id, sender_id, sender_name, message, direction, created_at, platform, account_username)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        ON CONFLICT (id) DO UPDATE SET
+            conversation_id  = EXCLUDED.conversation_id,
+            sender_id        = COALESCE(EXCLUDED.sender_id, messages.sender_id),
+            sender_name      = COALESCE(EXCLUDED.sender_name, messages.sender_name),
+            message          = COALESCE(EXCLUDED.message, messages.message),
+            direction        = COALESCE(EXCLUDED.direction, messages.direction),
+            created_at       = COALESCE(EXCLUDED.created_at, messages.created_at),
+            account_username = COALESCE(NULLIF(EXCLUDED.account_username, ''), messages.account_username)
+        """,
+        accepted,
+    )
 
 
 async def get_conversation_by_participant(
