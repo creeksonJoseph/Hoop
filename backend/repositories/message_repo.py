@@ -202,13 +202,10 @@ async def upsert_messages_batch(
             SELECT id, message, created_at, direction, row_num
             FROM ranked
             WHERE row_num <= 20 + cardinality($3::text[])
-              AND created_at BETWEEN $4 AND $5
             """,
             str(conversation_id),
             directions,
             batch_ids,
-            min(valid_timestamps) - datetime.timedelta(seconds=_DUPLICATE_WINDOW_SECONDS),
-            max(valid_timestamps) + datetime.timedelta(seconds=_DUPLICATE_WINDOW_SECONDS),
         )
 
     # Keep only the same recent candidates each per-message check would see.
