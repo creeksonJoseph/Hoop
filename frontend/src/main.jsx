@@ -8,8 +8,16 @@ import './index.css'
 import * as Sentry from '@sentry/react'
 
 Sentry.init({
-  dsn: 'https://71a0ecd5ad78cbe8126d4ba15f20db2d@o4512254075535360.ingest.de.sentry.io/4512254154113104',
-  environment: import.meta.env.DEV ? 'development' : 'production',
+  // Keep this pointed at the dedicated Hooop frontend Sentry project.
+  // The backend uses its own SENTRY_DSN configured in Render.
+  dsn: import.meta.env.VITE_SENTRY_DSN,
+  environment: import.meta.env.MODE,
+  initialScope: {
+    tags: {
+      'app.component': 'frontend',
+      'app.name': 'hooop',
+    },
+  },
   tracesSampleRate: import.meta.env.DEV ? 1.0 : 0.1,
   integrations: [
     Sentry.browserTracingIntegration(),
