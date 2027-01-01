@@ -345,9 +345,12 @@ async def get_messages_for_participant(
     conn: asyncpg.Connection,
     participant_username: str,
     account_username: str = "",
+    conversation: Optional[asyncpg.Record] = None,
 ) -> List[asyncpg.Record]:
     clean = participant_username.lower().strip().lstrip("@")
-    conv = await get_conversation_by_participant(conn, clean, account_username)
+    conv = conversation
+    if conv is None:
+        conv = await get_conversation_by_participant(conn, clean, account_username)
     if conv and conv.get("conversation_id"):
         msgs = await get_messages_by_conversation_id(conn, conv["conversation_id"])
         if msgs:
