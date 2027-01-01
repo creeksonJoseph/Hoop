@@ -46,20 +46,27 @@ def _extract_profile(conv: dict, fallback: str) -> tuple:
 async def wingman_messages(token: str):
     """Fetch messages for a wingman session. No authentication required - token-based."""
     pool = await get_pool()
+    # Keep the session and local-message reads on one acquired connection.
+    # This avoids a second pool release/reset and reuses the conversation lookup.
     async with pool.acquire() as conn:
         session = await session_repo.get_session_by_token(conn, token)
 
+        if session and session["access_level"] == "revoked":
+            raise ForbiddenError("Access revoked", code="ACCESS_REVOKED")
+
+        if session:
+            ig_username = session["ig_username"]
+            conv_rec = await message_repo.get_conversation_by_participant(
+                conn, ig_username
+            )
+            db_messages = await message_repo.get_messages_for_participant(
+                conn, ig_username, conversation=conv_rec
+            )
+
     if not session:
         raise NotFoundError("Link not found", code="LINK_NOT_FOUND")
-    if session["access_level"] == "revoked":
-        raise ForbiddenError("Access revoked", code="ACCESS_REVOKED")
 
     ig_username = session["ig_username"]
-
-    # 1. Try local database first (fast path)
-    async with pool.acquire() as conn:
-        db_messages = await message_repo.get_messages_for_participant(conn, ig_username)
-        conv_rec = await message_repo.get_conversation_by_participant(conn, ig_username)
 
     if db_messages:
         conv_id = conv_rec["conversation_id"] if conv_rec else (db_messages[0].get("conversation_id") or "db_conv")
