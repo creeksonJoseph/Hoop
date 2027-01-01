@@ -163,6 +163,13 @@ def init_sentry() -> None:
 
     sentry_sdk.init(
         dsn=config.SENTRY_DSN,
+        environment="production",
+        initial_scope={
+            "tags": {
+                "app.component": "backend",
+                "app.name": "hooop",
+            }
+        },
         send_default_pii=True,
         enable_logs=True,
         traces_sample_rate=1.0,
@@ -174,7 +181,7 @@ def init_sentry() -> None:
             StarletteIntegration(transaction_style="endpoint"),
         ],
     )
-    logging.info("[Sentry] Sentry SDK initialized for production error monitoring.")
+    logging.info("[Sentry] Backend Sentry SDK initialized for production error monitoring.")
 
 
 # ── Exception Registration ───────────────────────────────────────────────────

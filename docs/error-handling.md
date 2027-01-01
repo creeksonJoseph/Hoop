@@ -1,116 +1,55 @@
 # Error Handling & Sentry Monitoring
 
-This document details Hooop's production error handling architecture, the separation between client and server errors, and how Sentry is configured for real-time alerting.
+Hooop uses separate Sentry projects for its browser frontend and FastAPI backend. This keeps issues, alerts, releases, and ownership clear.
 
----
+## 1. Project separation
 
-## 1. Core Architecture & Philosophy
+Create or use two Sentry projects in the same organization:
 
-Hooop enforces a strict separation between client-side user errors (`4xx`) and server-side code crashes (`5xx`):
+| Service | Sentry project | Configuration |
+|---|---|---|
+| Frontend | `hooop` | Vercel build variable `VITE_SENTRY_DSN` |
+| Backend | `hoop-backend` | Render service variable `SENTRY_DSN` |
 
-- **4xx User Errors**: Handled gracefully and locally. These return consistent, structured JSON responses to the frontend and are filtered out from Sentry to prevent alert spam.
-- **5xx Server Errors**: Captured automatically by Sentry with full stack traces, request context, and performance spans, routing instant alerts to `errorlogs@hooop.tech`.
+**The two variables must contain DSNs from different Sentry projects.** Do not copy the frontend DSN into Render. DSNs are public project identifiers, but keep the Sentry auth token used for source-map uploads secret.
 
-```mermaid
-graph TD
-    Request["Incoming HTTP Request"] --> Router["FastAPI Router"]
-    Router --> Service["Service Layer"]
-    Service --> Repo["Repository Layer"]
-    
-    Router -.->|Client Error (4xx)| ClientHandler["4xx Exception Handlers"]
-    ClientHandler -->|Filtered Out| SentryBeforeSend["before_send Filter"]
-    SentryBeforeSend -->|Dropped (No Alert)| Drop["No Sentry Event"]
-    ClientHandler -->|JSON Response| Client["User Interface"]
-    
-    Service -.->|Unhandled Crash (5xx)| CatchAll["Global 500 Handler"]
-    CatchAll -->|Captured| SentrySDK["sentry_sdk.capture_exception()"]
-    SentrySDK -->|Alerts| SentryDashboard["Sentry / errorlogs@hooop.tech"]
-    CatchAll -->|Safe JSON 500| Client
-```
+Both SDKs also attach an `app.component` tag (`frontend` or `backend`) so events remain identifiable if they are ever viewed together.
 
----
+## 2. Frontend setup (Vercel)
 
-## 2. Client-Side Errors (4xx) - Handled Cleanly
+Set `VITE_SENTRY_DSN` in the Vercel project environment variables to the DSN for the `hooop` frontend project, for every environment where frontend monitoring is wanted. Redeploy after changing it because Vite embeds `VITE_*` variables at build time.
 
-Client errors represent expected validation failures, bad user input, or unauthorized requests.
+The frontend SDK captures browser-side unhandled exceptions and React errors through the Sentry error boundary. It does not automatically turn every handled API response into a frontend exception.
 
-### Supported Types & Status Codes
-- **400 Bad Request**: Handled via `BadRequestError` or `HTTPException(status_code=400)`.
-- **401 Unauthorized**: Handled via `AuthenticationError` or `HTTPException(status_code=401)`.
-- **403 Forbidden**: Handled via `ForbiddenError` or `HTTPException(status_code=403)`.
-- **404 Not Found**: Handled via `NotFoundError` or `HTTPException(status_code=404)`.
-- **409 Conflict**: Handled via `ConflictError` or `HTTPException(status_code=409)`.
-- **422 Validation Error**: Pydantic validation failures caught by `RequestValidationError`.
+## 3. Backend setup (Render)
 
-### Standardized Response Format
-Every 4xx error returns a predictable JSON structure consumed by custom frontend hooks:
-```json
-{
-  "success": false,
-  "message": "User-safe error explanation",
-  "detail": "User-safe error explanation",
-  "code": "ERROR_CODE"
-}
-```
+Set `SENTRY_DSN` in the Render backend service environment variables to the DSN for the separate `hoop-backend` project. Restart/redeploy the service after changing it.
 
-### Sentry Alert Suppression
-To keep monitoring clean and actionable, `backend/api/errors.py` implements a `sentry_before_send` hook:
-```python
-def sentry_before_send(event, hint):
-    if "exc_info" in hint:
-        _, exc_value, _ = hint["exc_info"]
-        if isinstance(exc_value, (HTTPException, StarletteHTTPException)) and exc_value.status_code < 500:
-            return None
-        if isinstance(exc_value, RequestValidationError):
-            return None
-        if isinstance(exc_value, AppException) and exc_value.status_code < 500:
-            return None
-    return event
-```
-Any 4xx exception returns `None` and is discarded by Sentry.
+The FastAPI SDK captures unhandled exceptions and explicit 5xx application/HTTP exceptions. Expected 4xx validation, authentication, and user errors are filtered out to avoid alert noise.
 
----
+## 4. Verification
 
-## 3. Server-Side Crashes (5xx) - Sentry Alerting
+After both deployments:
 
-Unhandled code crashes and database connectivity drops are caught by the global catch-all exception handler in `backend/api/errors.py`.
+1. Open the deployed frontend and trigger a browser-side test exception in a controlled test session. Confirm it appears in the `hooop` project with `app.component: frontend`.
+2. Call the backend's existing `/api/sentry-debug` route only when you are ready to create a deliberate test 500. Confirm it appears in `hoop-backend` with `app.component: backend`.
+3. Confirm each project has its own alert routing.
 
-### Escalation Flow
-1. The global `@app.exception_handler(Exception)` intercepts the unhandled error.
-2. The exception and full traceback are logged at `ERROR` level to stdout.
-3. The exception is captured and transmitted to Sentry via `sentry_sdk.capture_exception(exc)`.
-4. Sentry routes real-time error notifications directly to `errorlogs@hooop.tech`.
-5. The client receives a safe, generic 500 JSON response without leaking sensitive code, file paths, or database traces:
-   ```json
-   {
-     "success": false,
-     "message": "An unexpected server error occurred. Please try again in a moment.",
-     "detail": "An unexpected server error occurred. Please try again in a moment.",
-     "code": "INTERNAL_SERVER_ERROR"
-   }
-   ```
+Do not leave the debug route publicly accessible as a routine health check.
 
----
+## 5. Error policy
 
-## 4. Verifying Sentry Integration
+- **4xx client errors:** Return standardized JSON and do not create Sentry issues.
+- **5xx server errors:** Capture the exception in the backend project with request context and stack trace.
+- **Frontend runtime errors:** Capture browser exceptions and React render failures in the frontend project.
+- **API failures:** A handled API 4xx/5xx response is not automatically a frontend runtime error. The backend is responsible for reporting server exceptions; the frontend should only report a separate browser-side failure when one actually occurs.
 
-You can confirm that Sentry captures production errors end to end:
-1. Start the backend server (`uv run uvicorn main:app`).
-2. Make a GET request to:
-   ```bash
-   curl http://localhost:8000/api/sentry-debug
-   ```
-3. An unhandled `ZeroDivisionError` is simulated, captured by Sentry, and reported to your Sentry dashboard under the `hoop-backend` project.
+## 6. Environment variables
 
----
-
-## 5. Configuration & Environment Variables
-
-| Variable | Required | Description | Example |
-|:---|:---|:---|:---|
-| `SENTRY_DSN` | Production | Sentry Project DSN for capturing 5xx errors | `https://...@ingest.de.sentry.io/...` |
-| `FRONTEND_URL` | Production | Allowed frontend origin for CORS | `https://hooop.tech` |
-| `DATABASE_URL` | Yes | Supabase PostgreSQL connection URI with SSL | `postgresql://...@db....supabase.co:5432/...` |
-| `APP_MASTER_KEY` | Yes | Fernet 32-byte key for encrypting user API keys | `Base64 Fernet key` |
-| `JWT_SECRET` | Yes | 64-character hex secret for auth JWT tokens | `Hex string` |
-| `WINGMAN_SECRET` | Yes | 64-character hex secret for wingman tokens | `Hex string` |
+| Variable | Where | Purpose |
+|---|---|---|
+| `VITE_SENTRY_DSN` | Vercel frontend | Frontend Sentry project DSN |
+| `SENTRY_DSN` | Render backend | Backend Sentry project DSN |
+| `SENTRY_AUTH_TOKEN` | Vercel build environment | Optional/required for Sentry source-map upload; never expose with a `VITE_` prefix |
+| `VITE_API_URL` | Vercel frontend | Backend API base URL |
+| `DATABASE_URL` | Render backend | PostgreSQL connection |
