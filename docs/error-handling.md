@@ -1,55 +1,75 @@
 # Error Handling & Sentry Monitoring
 
-Hooop uses separate Sentry projects for its browser frontend and FastAPI backend. This keeps issues, alerts, releases, and ownership clear.
+Hooop uses separate Sentry projects for its browser frontend and FastAPI backend.
 
-## 1. Project separation
+## 1. Sentry projects
 
-Create or use two Sentry projects in the same organization:
-
-| Service | Sentry project | Configuration |
+| Service | Sentry project | DSN configuration |
 |---|---|---|
-| Frontend | `hooop` | Vercel build variable `VITE_SENTRY_DSN` |
-| Backend | `hoop-backend` | Render service variable `SENTRY_DSN` |
+| Frontend | `hooop` | Existing DSN is hardcoded in `frontend/src/main.jsx` |
+| Backend | `hoop-backend` | Render environment variable `SENTRY_DSN` |
 
-**The two variables must contain DSNs from different Sentry projects.** Do not copy the frontend DSN into Render. DSNs are public project identifiers, but keep the Sentry auth token used for source-map uploads secret.
+The frontend DSN configuration is intentionally unchanged. **Do not add or configure `VITE_SENTRY_DSN`** unless the frontend code is deliberately changed to read it. The current frontend SDK continues sending events to the existing hardcoded DSN.
 
-Both SDKs also attach an `app.component` tag (`frontend` or `backend`) so events remain identifiable if they are ever viewed together.
+The backend reads `SENTRY_DSN` from the Render service environment. Set it to the DSN belonging to the separate `hoop-backend` Sentry project. Do not reuse the frontend DSN.
 
-## 2. Frontend setup (Vercel)
+Both SDKs attach an `app.component` tag (`frontend` or `backend`) and an `app.name` tag (`hooop`).
 
-Set `VITE_SENTRY_DSN` in the Vercel project environment variables to the DSN for the `hooop` frontend project, for every environment where frontend monitoring is wanted. Redeploy after changing it because Vite embeds `VITE_*` variables at build time.
+## 2. Frontend monitoring
 
-The frontend SDK captures browser-side unhandled exceptions and React errors through the Sentry error boundary. It does not automatically turn every handled API response into a frontend exception.
+The Sentry SDK is initialized in `frontend/src/main.jsx` with the existing frontend project DSN. It captures browser-side unhandled exceptions and React render errors through the Sentry error boundary.
 
-## 3. Backend setup (Render)
+The frontend currently uses:
+- Production tracing sample rate: 10%.
+- Development tracing sample rate: 100%.
+- Session replay sample rate: 10%.
+- Error replay sample rate: 100%.
+- Text masking and media blocking for replay.
+- Default PII collection disabled.
 
-Set `SENTRY_DSN` in the Render backend service environment variables to the DSN for the separate `hoop-backend` project. Restart/redeploy the service after changing it.
+No Vercel Sentry DSN environment variable is required by the current implementation. If the hardcoded DSN is ever changed to an environment-based configuration, update this document and the frontend code together.
 
-The FastAPI SDK captures unhandled exceptions and explicit 5xx application/HTTP exceptions. Expected 4xx validation, authentication, and user errors are filtered out to avoid alert noise.
+## 3. Backend monitoring
 
-## 4. Verification
+The FastAPI Sentry SDK is initialized in `backend/api/errors.py` only when `config.SENTRY_DSN` is non-empty. `config.SENTRY_DSN` is read from the backend environment.
 
-After both deployments:
+Configure Render's `SENTRY_DSN` with the DSN for the `hoop-backend` project, then redeploy/restart the backend service for the environment change to take effect.
 
-1. Open the deployed frontend and trigger a browser-side test exception in a controlled test session. Confirm it appears in the `hooop` project with `app.component: frontend`.
-2. Call the backend's existing `/api/sentry-debug` route only when you are ready to create a deliberate test 500. Confirm it appears in `hoop-backend` with `app.component: backend`.
-3. Confirm each project has its own alert routing.
+The backend attaches:
+- `app.component: backend`
+- `app.name: hooop`
+- `environment: production`
 
-Do not leave the debug route publicly accessible as a routine health check.
+The backend uses a 100% transaction trace sample rate and 100% profile session sample rate. Review these rates against Sentry quota and cost before changing them.
 
-## 5. Error policy
+## 4. Error reporting policy
 
-- **4xx client errors:** Return standardized JSON and do not create Sentry issues.
-- **5xx server errors:** Capture the exception in the backend project with request context and stack trace.
-- **Frontend runtime errors:** Capture browser exceptions and React render failures in the frontend project.
-- **API failures:** A handled API 4xx/5xx response is not automatically a frontend runtime error. The backend is responsible for reporting server exceptions; the frontend should only report a separate browser-side failure when one actually occurs.
+- **Expected 4xx errors:** Validation, authentication, not-found, and other client errors are returned as structured JSON and are not intended to create Sentry issues.
+- **5xx application/HTTP errors:** The registered exception handlers explicitly send these exceptions to Sentry.
+- **Unhandled exceptions:** The catch-all handler logs and captures the exception, then returns a safe generic 500 response.
+- **Frontend runtime errors:** Browser exceptions and React render failures are captured by the frontend SDK.
+- **Handled API responses:** An API error response does not automatically become a frontend runtime exception. Backend server errors should be reported by the backend SDK.
 
-## 6. Environment variables
+## 5. Verification
+
+After deployment:
+
+1. Confirm the frontend is still reporting to the existing `hooop` project and events have the `app.component: frontend` tag.
+2. Confirm Render's `SENTRY_DSN` points to the separate `hoop-backend` project.
+3. If a deliberate test is appropriate, call the existing `/api/sentry-debug` route to generate a test 500 and confirm it appears in `hoop-backend` with `app.component: backend`.
+4. Confirm alert routing is configured independently in each Sentry project.
+
+The debug route deliberately raises an exception. Use it only for controlled verification, not as a health check.
+
+## 6. Relevant environment variables
 
 | Variable | Where | Purpose |
 |---|---|---|
-| `VITE_SENTRY_DSN` | Vercel frontend | Frontend Sentry project DSN |
-| `SENTRY_DSN` | Render backend | Backend Sentry project DSN |
-| `SENTRY_AUTH_TOKEN` | Vercel build environment | Optional/required for Sentry source-map upload; never expose with a `VITE_` prefix |
-| `VITE_API_URL` | Vercel frontend | Backend API base URL |
+| `SENTRY_DSN` | Render backend | DSN for the separate backend Sentry project |
 | `DATABASE_URL` | Render backend | PostgreSQL connection |
+| `FRONTEND_URL` | Render backend | Allowed frontend origin for CORS |
+| `VITE_API_URL` | Vercel frontend | Backend API base URL |
+
+The frontend Sentry DSN is currently hardcoded in `frontend/src/main.jsx`. There is no active `VITE_SENTRY_DSN` configuration in the frontend code.
+
+Sentry source-map upload configuration is not documented here because it is not established by the current application code/configuration. If source-map uploads are added, document the actual build integration and keep any auth token in a server-side build secret, never in a `VITE_*` variable.
