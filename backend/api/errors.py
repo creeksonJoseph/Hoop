@@ -164,12 +164,6 @@ def init_sentry() -> None:
     sentry_sdk.init(
         dsn=config.SENTRY_DSN,
         environment="production",
-        initial_scope={
-            "tags": {
-                "app.component": "backend",
-                "app.name": "hooop",
-            }
-        },
         send_default_pii=True,
         enable_logs=True,
         traces_sample_rate=1.0,
@@ -181,6 +175,10 @@ def init_sentry() -> None:
             StarletteIntegration(transaction_style="endpoint"),
         ],
     )
+    # sentry-sdk 2.x does not accept an "initial_scope" init option.
+    # Set tags through the supported public API after initialization.
+    sentry_sdk.set_tag("app.component", "backend")
+    sentry_sdk.set_tag("app.name", "hooop")
     logging.info("[Sentry] Backend Sentry SDK initialized for production error monitoring.")
 
 
