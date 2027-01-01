@@ -13,7 +13,7 @@ The frontend DSN configuration is intentionally unchanged. **Do not add or confi
 
 The backend reads `SENTRY_DSN` from the Render service environment. Set it to the DSN belonging to the separate `hoop-backend` Sentry project. Do not reuse the frontend DSN.
 
-Both SDKs attach an `app.component` tag (`frontend` or `backend`) and an `app.name` tag (`hooop`).
+Both SDKs attach an `app.component` tag (`frontend` or `backend`) and an `app.name` tag (`hooop`). The frontend uses Sentry's `initialScope` option; the backend sets these tags with `sentry_sdk.set_tag()` immediately after `sentry_sdk.init()`. The Python SDK does not accept `initial_scope` as an initialization option.
 
 ## 2. Frontend monitoring
 
@@ -35,7 +35,7 @@ The FastAPI Sentry SDK is initialized in `backend/api/errors.py` only when `conf
 
 Configure Render's `SENTRY_DSN` with the DSN for the `hoop-backend` project, then redeploy/restart the backend service for the environment change to take effect.
 
-The backend attaches:
+After initialization, the backend sets these tags using the supported Python SDK API:
 - `app.component: backend`
 - `app.name: hooop`
 - `environment: production`
